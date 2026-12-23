@@ -87,6 +87,61 @@ object Protocol {
      * 手机侧握手首帧（明文）: TLV1{05} TLV3{12位大写十六进制摘要 + NUL} TLV5{00=不加密}
      * 真华为手机 TLV5 发 02(开加密) 且另带含义未知的 TLV16/TLV18；探测版省略 16/18。
      */
+    // ---------- 建 socket 请求/应答 (阶段2: 申请 hicarAuth 子通道) ----------
+    // 蓝牙控制通道走消息层外层类型 2; 命令3请求 / 命令4应答, 值格式 (OpenHC SocketMessages):
+    //   请求 = EA(通道) EA(业务号) EA(标签长) 标签 EA(协议) [EA(uuid长) uuid]
+    //   应答 = EA(状态) EA(端口/通道号) EA(通道) EA(业务号) EA(标签长) 标签 EA(协议) [EA(uuid长) uuid]
+    // 蓝牙通道号=2, 认证业务号=19, 标签="hicarAuth", RFCOMM 子通道协议=0。
+    const val OUTER_MESSAGE = 2
+    const val CHANNEL_BLUETOOTH = 2
+    const val BUSINESS_AUTH = 19
+    const val TAG_AUTH = "hicarAuth"
+
+    fun socketCreateRequestFrame(channel: Int, businessId: Int, tag: String, protocol: Int): ByteArray {
+        val tagBytes = tag.toByteArray(Charsets.UTF_8)
+        val value = ea(channel) + ea(businessId) + ea(tagBytes.size) + tagBytes + ea(protocol)
+        return plainFrame(OUTER_MESSAGE, tlv(3, value))
+    }
+
+    class SocketResponse(
+        val status: Int, val portOrChannel: Int, val channel: Int,
+        val businessId: Int, val tag: String, val protocol: Int, val uuid: ByteArray?,
+    ) {
+        fun describe(): String =
+            "状态=$status(${if (status == 0) "接受" else "拒绝"}) 端口/通道号=$portOrChannel " +
+                "通道=$channel 业务=$businessId 标签=\"$tag\" 协议=$protocol " +
+                "uuid=${uuid?.toHex() ?: "无"}"
+    }
+
+    /** 解析命令4应答的 TLV 值; 格式不对抛 IllegalArgumentException。 */
+    fun parseSocketResponse(value: ByteArray): SocketResponse {
+        var off = 0
+        fun nextEa(what: String): Int {
+            val (v, n) = decodeEa(value, off, value.size)
+                ?: throw IllegalArgumentException("建socket应答 $what 不完整 @$off")
+            off += n
+            return v
+        }
+        fun nextBytes(what: String): ByteArray {
+            val len = nextEa("$what 长度")
+            if (len > value.size - off)
+                throw IllegalArgumentException("建socket应答 $what 声明${len}字节只剩${value.size - off}")
+            val b = value.copyOfRange(off, off + len)
+            off += len
+            return b
+        }
+        val status = nextEa("状态")
+        val port = nextEa("端口/通道号")
+        val channel = nextEa("通道")
+        val business = nextEa("业务号")
+        val tag = String(nextBytes("标签"), Charsets.UTF_8)
+        val protocol = nextEa("协议")
+        val uuid = if (off < value.size) nextBytes("uuid") else null
+        if (off < value.size)
+            throw IllegalArgumentException("建socket应答末尾多出 ${value.size - off} 字节")
+        return SocketResponse(status, port, channel, business, tag, protocol, uuid)
+    }
+
     fun handshakeFrame(summary12Hex: String): ByteArray {
         require(summary12Hex.length == 12)
         val payload = tlv(1, byteArrayOf(PHONE_VERSION.toByte())) +
