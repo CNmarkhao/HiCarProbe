@@ -84,6 +84,8 @@ fun main() {
         resp.businessId == 19 && resp.tag == "hicarAuth" && resp.uuid!!.size == 16)
 
     stage3Checks()
+    hisightChecks()
+    fallbackChecks()
 
     // HiChain 回环: 客户端 (被测) <-> 服务端镜像
     loopback()
@@ -166,7 +168,7 @@ private fun stage3Checks() {
     // 设备记录: 104 掩码 / 101 / module5 端口宣告回环
     val rec104 = S.parseDeviceRecords(S.serviceRequest104()).single()
     check("阶段3 服务请求104", rec104.module == 3L && rec104.type == -1 &&
-        rec104.data.toHexUpper() == "E80027FFFF")
+        rec104.data.toHexUpper() == "E80000033F")
     val rec101 = S.parseDeviceRecords(S.deviceInfo101("abc123", "Xiaomi", "192.168.88.2")).single()
     check("阶段3 设备信息101", rec101.module == 3L &&
         String(rec101.data, Charsets.UTF_8).contains("\"deviceType\": 1"))
@@ -249,6 +251,12 @@ private fun stage3Checks() {
     check("探针 重协商帧", capFrame.outerType == 4 && capFrame.crcOk)
     val rec104mask = S.parseDeviceRecords(S.serviceRequest104(8)).single()
     check("探针 104掩码8", rec104mask.data.toHexUpper() == "E800000008")
+    val rec502 = S.parseDeviceRecords(S.brandIconRecord()).single()
+    check("探针 品牌图标502", rec502.module == 1L && rec502.type == 502 &&
+        String(rec502.data, Charsets.UTF_8).contains("brandIconData"))
+    check("探针 speaker触发", S.parseDmsdpText(S.speakerTriggerText(7)).header("ServiceID") == "speaker1")
+    check("探针 时间同步有符号Low", S.parseDmsdpText(
+        S.timeSyncText(1, 40002, 0x1_FFFF_FFFFL)).header("TimeUsLow") == "-1")
 }
 
 /** 服务端镜像 (车机角色), 流程同 OpenHC KeyAgreement。 */
@@ -406,4 +414,99 @@ private fun loopback() {
     }
     suppressChecks = false
     check("回环 错误PIN 被拒", badFailed && !badClient.succeeded)
+}
+
+/** HiSight 自检: 2026-12-24晚实车 ANNOUNCE 原文 + 协商消息 + 视频封包回环。 */
+private fun hisightChecks() {
+    val H = HiSightProtocol
+    // 实车首帧: BE32(0x8A=138) || ANNOUNCE...(142B 总长)
+    val carAnnounce = "ANNOUNCE * RTSP/1.0\r\nCSeq: 1\r\nContent-Type: text/parameters\r\n" +
+        "Content-Length: 55\r\n\r\nencrypt_description: encrypt_list=aes128ctr;version=1\r\n"
+    val framed = H.frame(carAnnounce.toByteArray())
+    check("HiSight实车ANNOUNCE帧长142/前缀8A", framed.size == 142 && framed[3] == 0x8A.toByte())
+    val dec = HiSightProtocol.FrameDecoder()
+    dec.append(framed.copyOfRange(0, 50))
+    check("HiSight半包不交帧", dec.next() == null)
+    dec.append(framed.copyOfRange(50, framed.size))
+    val payload = dec.next()
+    val msg = H.parseRtsp(payload!!)
+    check("HiSight ANNOUNCE解析", msg.method == "ANNOUNCE" && msg.cseq == 1 &&
+        msg.body.contains("aes128ctr"))
+    check("HiSight手机ANNOUNCE CSeq8", H.parseRtsp(H.phoneAnnounce().toByteArray()).cseq == 8)
+    check("HiSight ok含Date/Cseq", H.ok(1).contains("Date: ") && H.ok(1).contains("Cseq: 1"))
+    // 能力解析+选择: 领克06 display 1920x720
+    val capBody = "his_version: 1.1\r\n" +
+        "his_video_formats: codecs 1;fps 60;dpi 160;scr-w 1920;scr-h 720;width 1920;height 720\r\n" +
+        "his_uibc_capability: input_category_list=GENERIC;generic_cap_list=left_point_down, left_point_up, left_move;\r\n" +
+        "his_device_type: device_type 4;subtype 0;\r\n"
+    val cap = H.parseCapability(capBody)
+    check("HiSight能力解析1920x720@30封顶", cap.width == 1920 && cap.height == 720 && cap.fps == 30 && cap.uibcAdvertised)
+    val sel = H.selectionBody(cap)
+    check("HiSight选择正文", sel.contains("width 1920") && sel.contains("left_point_down") &&
+        sel.contains("source_device_type 7"))
+    check("HiSight Transport", H.transport(5000, 5001).contains("server_port=5000") &&
+        H.transport(5000, 5001).contains("remotectl_port=5001"))
+    // 视频封包回环: 拆BE32/RTP/PES, 解密ES应还原AU
+    val key = ByteArray(16) { it.toByte() }
+    val cipher = Stage3Protocol.AesCtr(key)
+    val au = ByteArray(5000) { (it * 7 % 251).toByte() }
+    val (bytes, nextSeq) = H.packetizeVideo(cipher, SecureRandom(), au, 90000, 64998, 0x11223344)
+    val pes = java.io.ByteArrayOutputStream()
+    var pos = 0; var seqs = ArrayList<Int>(); var markerSeen = false
+    while (pos < bytes.size) {
+        val len = ((bytes[pos].toInt() and 0xFF) shl 24) or ((bytes[pos + 1].toInt() and 0xFF) shl 16) or
+            ((bytes[pos + 2].toInt() and 0xFF) shl 8) or (bytes[pos + 3].toInt() and 0xFF)
+        val rtp = bytes.copyOfRange(pos + 4, pos + 4 + len)
+        check("HiSight RTP头", rtp[0] == 0x80.toByte() && (rtp[1].toInt() and 0x7F) == 96)
+        seqs.add(((rtp[2].toInt() and 0xFF) shl 8) or (rtp[3].toInt() and 0xFF))
+        if (rtp[1].toInt() and 0x80 != 0) markerSeen = true
+        pes.write(rtp, 12, rtp.size - 12)
+        pos += 4 + len
+    }
+    val pesBytes = pes.toByteArray()
+    check("HiSight序号64999回绕", seqs == listOf(64998, 64999, 0, 1, 2) && nextSeq == 3)
+    check("HiSight marker在末包", markerSeen)
+    check("HiSight PES头", pesBytes[0].toInt() == 0 && pesBytes[2].toInt() == 1 &&
+        pesBytes[6] == 0x84.toByte() && pesBytes[7] == 0x80.toByte())
+    val es = cipher.open(pesBytes.copyOfRange(14, pesBytes.size))
+    check("HiSight ES解密还原AU", es.contentEquals(au))
+}
+
+/** 自动兜底版纯逻辑自检: 重试阶梯/固定画布/防抖/自适应码率/静态保活。 */
+private fun fallbackChecks() {
+    val A = AutoFallback
+    check("兜底 蓝牙失败分类", A.classify("连接控制通道", "RFCOMM均失败") == AutoFallback.FailKind.BLUETOOTH)
+    check("兜底 WiFi发起帧分类+等5秒", A.classify("WiFi发起帧超时", "车机不发发起帧") == AutoFallback.FailKind.WIFI_INITIATOR &&
+        A.retryDelayMs(AutoFallback.FailKind.WIFI_INITIATOR) == 5_000L)
+    check("兜底 ANNOUNCE分类", A.classify("等ANNOUNCE", "95秒未连") == AutoFallback.FailKind.ANNOUNCE)
+    check("兜底 会话abort分类", A.classify("HiSight异常", "推流异常") == AutoFallback.FailKind.SESSION_ABORT)
+    check("兜底 最多自动重连3次", A.shouldRetry(0, false) && A.shouldRetry(2, false) &&
+        !A.shouldRetry(3, false) && !A.shouldRetry(0, true))
+    check("兜底 RFCOMM通道轮换", !A.rfcommInsecureFirst(0) && A.rfcommInsecureFirst(1) &&
+        !A.rfcommInsecureFirst(2) && A.rfcommRefreshSdpCache(2) && !A.rfcommRefreshSdpCache(1))
+    check("兜底 固定画布1750x720", A.canvasSize(1920, 720) == (1750 to 720) &&
+        A.canvasSize(1750, 720) == (1750 to 720) && A.canvasSize(1280, 720) == (1280 to 720))
+    val portrait = A.fitRect(648, 1440, 1750, 720)
+    check("兜底 竖屏合成居中", portrait[3] == 720 && portrait[2] in 320..328 && portrait[0] > 700)
+    val landscape = A.fitRect(1440, 648, 1750, 720)
+    check("兜底 横屏合成铺满高", landscape[3] == 720 && landscape[2] in 1590..1610)
+    check("兜底 采集长边1440", A.captureSize(1080, 2400, 1750, 720).let { it.second == 1440 && it.first in 644..652 })
+    val deb = AutoFallback.ResizeDebouncer()
+    deb.init(648, 1440)
+    check("兜底 resize同尺寸忽略", !deb.shouldAdjust(648, 1440, 10_000))
+    check("兜底 resize同向抖动忽略", !deb.shouldAdjust(600, 1300, 10_000))
+    check("兜底 横竖翻转允许", deb.shouldAdjust(1440, 648, 10_000))
+    check("兜底 翻转防抖1秒", !deb.shouldAdjust(648, 1440, 10_500) && deb.shouldAdjust(648, 1440, 11_001))
+    val adapter = AutoFallback.BitrateAdapter()
+    check("兜底 码率起步6Mbps", adapter.bitrate == 6_000_000)
+    check("兜底 卡顿降码率", adapter.evaluate(15.0, 30, 30.0) && adapter.bitrate == 4_000_000)
+    adapter.evaluate(29.0, 30, 3.0); adapter.evaluate(29.0, 30, 3.0)
+    check("兜底 健康3窗口升码率", adapter.evaluate(29.0, 30, 3.0) && adapter.bitrate == 6_000_000)
+    check("兜底 I帧间隔2秒", A.I_FRAME_INTERVAL_SEC == 2)
+    check("后台修复 看门狗正常不触发", A.encoderWatchdog(10, 10_000, 30, 0) == 0 &&
+        A.encoderWatchdog(100, 2_000, 30, 0) == 0)
+    check("后台修复 看门狗先请求I帧", A.encoderWatchdog(100, 5_000, 30, 0) == 1)
+    check("后台修复 看门狗再重建编码器", A.encoderWatchdog(100, 5_000, 30, 1) == 2)
+    check("兜底 静态保活判定", !A.isStatic(10_000, 9_000) && A.isStatic(10_000, 7_000) &&
+        A.effectiveFps(30, true) == 5 && A.effectiveFps(30, false) == 30)
 }

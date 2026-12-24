@@ -364,7 +364,7 @@ object Stage3Protocol {
 
     fun timeSyncText(cseq: Int, timeServerPort: Int, monotonicUs: Long): ByteArray {
         val high = (monotonicUs ushr 32).toString()
-        val low = (monotonicUs and 0xFFFF_FFFFL).toString()
+        val low = (monotonicUs and 0xFFFF_FFFFL).toInt().toString() // 真手机按有符号写低32位
         return dmsdpText(
             "SET_PARAMETER * DMSDP/1.0",
             listOf(
@@ -444,11 +444,11 @@ object Stage3Protocol {
         return deviceRecord(3, -1, Protocol.ea(101) + json.toByteArray(Charsets.UTF_8))
     }
 
-    /** 设备信息 101 全字段变体（探针档位用）：镜像车机 101 的字段集
-     *  (bluetoothMac/btName/remoteIp/port/businessId)，deviceType=1 手机。
-     *  基线 101 只有 deviceId/deviceType/deviceName/localIp/properties，
-     *  吉利车机若按 bluetoothMac 绑定投屏入口或读 remoteIp 决定反连目标，
-     *  全字段版可区分。remoteIp 填车机 IP，localIp 由调用方决定填实际/建议 IP。 */
+    /** 设备信息 101 全字段（基线）：字段集经 dmsdp 14.2.1.300 PackageTool 证实
+     *  deviceId/deviceName/deviceType/bluetoothMac/btName/localIp/remoteIp/port/
+     *  businessId/properties，deviceType=1 手机，连接建立时发送。
+     *  properties: 2016=support_version(JSON字符串, 服务类型->版本, mic/speaker=2
+     *  其余=1), 2031=ro.build.display.id。remoteIp 填车机 IP。 */
     fun deviceInfo101Full(
         selfAuthId: String, deviceName: String, localIp: String,
         remoteIp: String, bluetoothMac: String,
@@ -459,11 +459,12 @@ object Stage3Protocol {
             "\"btName\": ${MiniJson.quote(deviceName)}, " +
             "\"localIp\": ${MiniJson.quote(localIp)}, " +
             "\"remoteIp\": ${MiniJson.quote(remoteIp)}, \"port\": -1, \"businessId\": 1, " +
-            "\"properties\": {\"5001\": true}}"
+            "\"properties\": {\"2016\": \"{\\\"1\\\":1,\\\"2\\\":2,\\\"4\\\":2,\\\"8\\\":1,\\\"16\\\":1," +
+            "\\\"256\\\":1,\\\"512\\\":1,\\\"2048\\\":1,\\\"4096\\\":1}\", \"2031\": \"HUAWEI Mate 70\"}}"
         return deviceRecord(3, -1, Protocol.ea(101) + json.toByteArray(Charsets.UTF_8))
     }
 
-    /** 手机侧服务声明 102（探针档位用）：真手机是否在 DMSDP 里声明自己的服务未知，
+    /** 手机侧服务声明 102（探针档位用）：dmsdp 源端不发 102（102 只在设备端发），
      *  车机若等手机声明 display/投屏服务才反连，此档可区分。
      *  serviceType=8 与车机 display1 一致，properties 给投屏能力占位。 */
     fun phoneService102(selfAuthId: String, deviceName: String): ByteArray {
@@ -478,10 +479,13 @@ object Stage3Protocol {
     /** HiSight 宣告端口候选（探针矩阵）：真手机端口样本有 7000（OpenHC 测试向量），
      *  我们此前用随机高位 34k-37k 均无反连。候选覆盖低位/中位/高位，
      *  全部同时监听、逐档宣告，车机连哪个即定位端口范围限制。 */
-    val HISIGHT_PORT_CANDIDATES = listOf(7000, 8000, 18080, 27015, 37005)
+    val HISIGHT_PORT_CANDIDATES = listOf(7000, 8000, 18080, 27015, 37005, 40078, 41000)
 
-    /** 服务请求 104: BE32 服务类型掩码（镜像测试向量 0x0027FFFF，请求车机全部服务声明）。 */
-    fun serviceRequest104(mask: Int = 0x0027FFFF): ByteArray {
+    /** 服务请求 104: BE32 服务类型掩码。真手机应用层在 DMSDP 通道建立后
+     *  requestDeviceService(831)，831=1|2|4|8|16|32|256|512 正是其处理的
+     *  服务类型集（2026-12-24 HiCar 14.2.0.400 静态分析）；此前镜像测试向量的
+     *  0x0027FFFF 会多请求 remotectrl/mouse/partial 等服务，降为探针变体。 */
+    fun serviceRequest104(mask: Int = 831): ByteArray {
         val body = ByteArray(4)
         putBe32(body, 0, mask)
         return deviceRecord(3, -1, Protocol.ea(104) + body)
@@ -503,8 +507,10 @@ object Stage3Protocol {
     fun managementRecord(cmdId: Int): ByteArray =
         deviceRecord(1, 17, "{\"cmdId\":\"$cmdId\"}".toByteArray(Charsets.UTF_8))
 
-    /** 服务状态 103: EA(103)‖BE32(动作)‖服务JSON。已知动作 202=暂停(投屏界面点车机图标时手机发);
-     *  启动动作未知, 201 为推测(升级试探用, 日志标明)。serviceJson 用车机102原样回显。 */
+    /** 服务状态 103: EA(103)‖BE32(动作)‖服务JSON。dmsdp 14.2.1.300 证实:
+     *  线上 103 只由 updateDeviceService 发出且只有 display 服务走此路,
+     *  动作 202=暂停/203=恢复; startDeviceService 是本地启动不发线上消息
+     *  (201=UPDATE/204=START 只是本地事件码)。serviceJson 用车机102原样回显。 */
     fun serviceStatus103(action: Int, serviceJson: String): ByteArray {
         val body = ByteArray(4)
         putBe32(body, 0, action)
@@ -583,4 +589,18 @@ object Stage3Protocol {
             else -> plain
         }
     }
+
+    /** 品牌图标请求 module1/type502 {"brandIconData":"PNG"} (dmsdp 包内无此消息,
+     *  若真手机发也是 HiCar 应用层 sendData, 保留探针档)。 */
+    fun brandIconRecord(): ByteArray =
+        deviceRecord(1, 502, "{\"brandIconData\":\"PNG\"}".toByteArray(Charsets.UTF_8))
+
+    /** speaker触发 SET_PARAMETER 文本 (真手机发, 原厂可能以音频触发为会话完整标志)。 */
+    fun speakerTriggerText(cseq: Int): ByteArray = dmsdpText(
+        "SET_PARAMETER * DMSDP/1.0",
+        listOf(
+            "CSeq" to cseq.toString(),
+            "ServiceID" to "speaker1",
+            "msdp_trigger_method" to "OPTIONS",
+        ))
 }

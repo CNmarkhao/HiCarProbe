@@ -47,7 +47,14 @@ class Stage3Session(
     private val log: (String) -> Unit,
     private val describeFrame: (Protocol.Frame) -> Unit,
     private val onPrompt: (String) -> Unit,
+    /** 自动重连轮次 0=首次, 1..3=自动重连 (换蓝牙通道/清缓存策略随轮次变化)。 */
+    private val attempt: Int = 0,
 ) {
+    /** 会话结束类型: user_stop/car_teardown/abort, 供自动重连判定。 */
+    @Volatile var lastEndKind: String = "unknown"
+    @Volatile private var carNetwork: Network? = null
+    @Volatile private var dmsdpRef: DmsdpControl? = null
+    @Volatile private var hisightSenderRef: HiSightSender? = null
     class Stage3Exception(val step: String, message: String) : Exception("[$step] $message")
 
     private val random = SecureRandom()
@@ -60,6 +67,8 @@ class Stage3Session(
     private val udpSockets = ArrayList<java.net.DatagramSocket>()
     /** 车机 102 里 display1 服务 JSON 原文 (发 103 服务状态时回显)。 */
     @Volatile private var displayServiceJson: String? = null
+    /** 车机全部 102 服务 JSON 原文 (按收到顺序; 真手机收到声明后逐个启动服务)。 */
+    private val carServiceJsons = java.util.Collections.synchronizedList(ArrayList<String>())
     /** 时间同步应答策略切换时重宣告 HiSight 端口的钩子 (DMSDP 就绪后设置)。 */
     private val reannounceHook = AtomicReference<(() -> Unit)?>(null)
 
@@ -67,7 +76,7 @@ class Stage3Session(
     private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
 
     fun run(): String {
-        log("阶段3开始: WiFi入网 + DMSDP会话, 成功判据=车机反连HiSight端口发ANNOUNCE")
+        log("阶段3开始(${if (attempt == 0) "首次连接" else "自动重连第${attempt}次"}): WiFi入网 + DMSDP会话, 成功判据=车机反连HiSight端口发ANNOUNCE")
         log("阶段3提示: 手机无SIM靠WiFi, 加入车机热点后无外网属正常; 中途会弹系统WiFi连接确认框, 请点连接")
         log("阶段3提示: 测试期间请保持亮屏别锁屏 (已加保持亮屏+WakeLock+WiFiLock防锁屏断连)")
         // 防锁屏断连: 锁屏后系统可能暂停网络/进程导致保活中断、车机判死
@@ -75,7 +84,7 @@ class Stage3Session(
             val pm = context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
             wakeLock = pm.newWakeLock(
                 android.os.PowerManager.PARTIAL_WAKE_LOCK, "HiCarProbe:Stage3").apply {
-                setReferenceCounted(false); acquire(5 * 60_000L)
+                setReferenceCounted(false); acquire() // 会话全程持有(旧版5分钟超时会中途失效), cleanup释放
             }
             val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE)
                 as android.net.wifi.WifiManager
@@ -95,7 +104,7 @@ class Stage3Session(
                 identity = identity, selfAuthIdSeed = selfAuthIdSeed, pin = pin,
                 packageName = packageName, serviceType = serviceType,
                 envelopeVersion = envelopeVersion, log = log, describeFrame = describeFrame,
-                retainControl = true,
+                retainControl = true, attempt = attempt,
             ).run()
             retained = auth.retained
                 ?: throw Stage3Exception("STS认证", "认证成功但控制通道未保留")
@@ -127,12 +136,14 @@ class Stage3Session(
             // HiSight 多端口监听先开好 (探针矩阵: 端口范围嫌疑, 全部同时监听逐档宣告)
             val announceRef = AtomicReference<String?>(null)
             val announceLatch = CountDownLatch(1)
+            val hisightEnded = AtomicReference<String?>(null)
+            val hisightClaimed = AtomicBoolean(false)
             val hisightPorts = ArrayList<Int>()
             for (candidate in Stage3Protocol.HISIGHT_PORT_CANDIDATES) {
                 try {
                     val srv = ServerSocket(candidate).also { servers.add(it) }
                     hisightPorts.add(srv.localPort)
-                    Thread { acceptAnnounce(srv, announceRef, announceLatch) }
+                    Thread { acceptAnnounce(srv, localIp, announceRef, announceLatch, hisightEnded, hisightClaimed) }
                         .apply { isDaemon = true }.start()
                 } catch (e: Exception) {
                     log("HiSight候选端口$candidate 监听失败: ${e.message} (跳过此档)")
@@ -141,7 +152,7 @@ class Stage3Session(
             // 随机高位端口作对照档 (此前真车用的就是随机高位)
             val randomServer = ServerSocket(0).also { servers.add(it) }
             hisightPorts.add(randomServer.localPort)
-            Thread { acceptAnnounce(randomServer, announceRef, announceLatch) }
+            Thread { acceptAnnounce(randomServer, localIp, announceRef, announceLatch, hisightEnded, hisightClaimed) }
                 .apply { isDaemon = true }.start()
             // 文件分享端口探针监听 (cmdId7/8 宣告后车机若反连, 证明IP可达+管理通道通)
             val filePorts = listOf(18081, 18082)
@@ -152,6 +163,13 @@ class Stage3Session(
                         .apply { isDaemon = true }.start()
                 } catch (e: Exception) { log("文件探针端口$fp 监听失败: ${e.message}") }
             }
+            // 广谱入站监听: 常见投屏/RTSP端口, 车机连任一都记录 (不宣告, 只证伪未监听端口)
+            for (extra in listOf(80, 443, 554, 1935, 5000, 6000, 8080, 8554, 9000, 10000, 20000, 30000)) {
+                try {
+                    val srv = ServerSocket(extra).also { servers.add(it) }
+                    Thread { acceptAndLog(srv, "广谱入站探针端口$extra") }.apply { isDaemon = true }.start()
+                } catch (_: Exception) { log("广谱端口$extra 监听失败(跳过)") }
+            }
             // UDP 同端口监听 (车机若先发UDP探活/宣告, 记录之)
             try {
                 val udpProbe = java.net.DatagramSocket(hisightPorts.first()).also { udpSockets.add(it) }
@@ -160,6 +178,10 @@ class Stage3Session(
             } catch (e: Exception) { log("HiSight UDP探针监听失败: ${e.message}") }
             val timeUdp = java.net.DatagramSocket(0).also { udpSockets.add(it) }
             val kaUdp = java.net.DatagramSocket(0).also { udpSockets.add(it) }
+            // 网络只绑投屏 socket: UDP 保活/时间同步绑车机网络, 不绑全进程
+            for (u in udpSockets) try { network.bindSocket(u) } catch (e: Exception) {
+                log("UDP socket绑车机网络失败: ${e.message} (继续, 靠路由)")
+            }
             val udpCipher = Stage3Protocol.AesCtr(sessionKey!!)
             Thread { timeSyncLoop(timeUdp, udpCipher) }.apply { isDaemon = true }.start()
             Thread { udpKeepAliveLoop(kaUdp, udpCipher) }.apply { isDaemon = true }.start()
@@ -175,10 +197,11 @@ class Stage3Session(
             // 7) DMSDP 控制连接
             val controlSock = connectTcp(network, info.carIp, controlPort, "DMSDP控制连接")
             val dmsdp = DmsdpControl(controlSock, sessionKey!!)
+            dmsdpRef = dmsdp
             dmsdp.startReader()
             dmsdpCryptoHandshake(dmsdp, kaUdp.localPort)
             log("阶段3[7/8] DMSDP控制连接已切AES-128-CTR加密")
-            dmsdpExchange(dmsdp, auth.selfAuthId, localIp, timeUdp.localPort)
+            dmsdpExchange(dmsdp, auth.selfAuthId, localIp, info.carIp, timeUdp.localPort)
 
             // 8) 宣告 HiSight 端口 + 探针矩阵等 ANNOUNCE (多路并行, 一次测试区分多嫌疑)
             // 每档只变一个变量并日志标明; ANNOUNCE 在哪档后到达即定位, 全程无反连则逐档排除。
@@ -193,15 +216,27 @@ class Stage3Session(
                 try { announce(currentPort, "时间同步策略切换重宣告") }
                 catch (e: Exception) { log("重宣告失败: ${e.message}") }
             }
-            log("阶段3[8/8] 探针矩阵开始, 等车机反连发ANNOUNCE (最长90秒, 每约6秒一档: " +
+            // 监听自连验证: 排除防火墙导致监听不可达 (经车机网络socketFactory自连)
+            try {
+                val selfSock = network.socketFactory.createSocket()
+                selfSock.connect(InetSocketAddress(localIp, hisightPorts.first()), 3_000)
+                log("监听自连验证: 连自己 $localIp:${hisightPorts.first()} 成功 (监听可达)")
+                selfSock.close()
+            } catch (e: Exception) {
+                log("监听自连验证失败: ${e.javaClass.simpleName}: ${e.message} (监听可能不可达!)")
+            }
+            log("阶段3[8/8] 探针矩阵开始, 等车机反连发ANNOUNCE (最长95秒, 超时自动清理并重连, 每约6秒一档: " +
                 "端口范围/101全字段/101报建议IP/手机102声明/103启动/管理消息/文件端口反连/" +
                 "蓝牙探活+能力串重协商/DMSDP文本/104掩码; 期间DMSDP保活+时间同步策略轮换)...")
             val waitStart = System.currentTimeMillis()
-            val deadline = waitStart + 90_000
+            val deadline = waitStart + 95_000
             var nextKeepAlive = waitStart + 1_000
             var escalation = 0
+            var lastHoldAnnounce = 0L
             fun portAt(i: Int): Int = hisightPorts[minOf(i, hisightPorts.size - 1)]
             while (System.currentTimeMillis() < deadline) {
+                if (SessionControl.stopRequested)
+                    throw Stage3Exception("用户停止", "用户正常停止投屏")
                 if (announceLatch.await(200, TimeUnit.MILLISECONDS)) break
                 var incoming = dmsdp.pollFrame(0)
                 while (incoming != null) {
@@ -242,7 +277,7 @@ class Stage3Session(
                     escalation == 12 && waitedSec >= 78 -> 13
                     else -> 0
                 }
-                if (due > 0) {
+                if (due > 0 && !hisightClaimed.get()) {
                     escalation = due
                     try {
                         when (due) {
@@ -250,35 +285,39 @@ class Stage3Session(
                                 announce(portAt(1), "探针档1 端口范围") }
                             2 -> { log("探针档2 (${waitedSec}s): 101全字段(bluetoothMac/btName/remoteIp, localIp=实际$localIp)+换端口${portAt(2)} (101字段缺失/蓝牙MAC绑定嫌疑)")
                                 dmsdp.sendRecord(Stage3Protocol.deviceInfo101Full(
-                                    auth.selfAuthId, deviceName, localIp, info.carIp, wifiMac),
-                                    "设备信息101全字段 localIp=$localIp bluetoothMac=$wifiMac")
+                                    auth.selfAuthId, deviceName, localIp, info.carIp, phoneBluetoothMac()),
+                                    "设备信息101全字段 localIp=$localIp bluetoothMac=${phoneBluetoothMac()}")
                                 announce(portAt(0), "探针档2 101全字段(端口固定基线)") }
                             3 -> { log("探针档3 (${waitedSec}s): 101全字段 localIp改报建议IP=${info.phoneIp}+换端口${portAt(3)} (车机按101.localIp反连嫌疑)")
                                 dmsdp.sendRecord(Stage3Protocol.deviceInfo101Full(
-                                    auth.selfAuthId, deviceName, info.phoneIp, info.carIp, wifiMac),
+                                    auth.selfAuthId, deviceName, info.phoneIp, info.carIp, phoneBluetoothMac()),
                                     "设备信息101全字段 localIp=${info.phoneIp}(建议IP)")
                                 announce(portAt(0), "探针档3 101报建议IP(端口固定基线)") }
                             4 -> { log("探针档4 (${waitedSec}s): 手机侧102服务声明(display)+换端口${portAt(4)} (HiSight需先声明服务嫌疑)")
                                 dmsdp.sendRecord(Stage3Protocol.phoneService102(auth.selfAuthId, deviceName),
                                     "手机服务声明102 display1")
                                 announce(portAt(0), "探针档4 手机102声明(端口固定基线)") }
-                            5 -> { log("探针档5 (${waitedSec}s): 服务状态103动作201+随机高位端口${portAt(5)} (display需请求启动嫌疑, 高位端口对照)")
+                            5 -> { log("探针档5 (${waitedSec}s): 服务状态103动作203(RESUME)+随机高位端口${hisightPorts.last()} (display需请求启动嫌疑, 高位端口对照)")
                                 displayServiceJson?.let {
-                                    dmsdp.sendRecord(Stage3Protocol.serviceStatus103(201, it),
-                                        "服务状态103 action=201 display1")
+                                    dmsdp.sendRecord(Stage3Protocol.serviceStatus103(203, it),
+                                        "服务状态103 action=203(RESUME) display1")
                                 } ?: log("探针档5: 没抓到display1声明JSON, 跳过103")
-                                announce(portAt(5), "探针档5 103动作201+高位端口") }
-                            6 -> { log("探针档6 (${waitedSec}s): 服务状态103动作200+管理cmdId9+端口${portAt(0)} (启动动作变体)")
-                                displayServiceJson?.let {
-                                    dmsdp.sendRecord(Stage3Protocol.serviceStatus103(200, it),
-                                        "服务状态103 action=200 display1")
-                                }
+                                announce(hisightPorts.last(), "探针档5 103动作203+随机高位端口") }
+                            6 -> { log("探针档6 (${waitedSec}s): display103动作202->203(暂停/恢复, updateDeviceService线上序)+管理cmdId9+端口${portAt(0)}")
+                                displayServiceJson?.let { json ->
+                                    dmsdp.sendRecord(Stage3Protocol.serviceStatus103(202, json),
+                                        "服务状态103 action=202 display1")
+                                    dmsdp.sendRecord(Stage3Protocol.serviceStatus103(203, json),
+                                        "服务状态103 action=203 display1")
+                                } ?: log("探针档6: 没抓到display1声明JSON, 跳过103")
                                 dmsdp.sendRecord(Stage3Protocol.managementRecord(9), "管理消息cmdId=9")
-                                announce(portAt(0), "探针档6 103动作200") }
-                            7 -> { log("探针档7 (${waitedSec}s): 管理消息cmdId3/4/5/6+端口${portAt(1)} (未知管理命令嫌疑)")
-                                for (cmd in listOf(3, 4, 5, 6))
-                                    dmsdp.sendRecord(Stage3Protocol.managementRecord(cmd), "管理消息cmdId=$cmd")
-                                announce(portAt(0), "探针档7 管理消息3-6(端口固定基线)") }
+                                announce(portAt(0), "探针档6 display103/202->203") }
+                            7 -> { log("探针档7 (${waitedSec}s): 品牌图标502+speaker触发 (真手机会话完整标志嫌疑)")
+                                dmsdp.sendRecord(Stage3Protocol.brandIconRecord(), "品牌图标请求 module1/type502")
+                                val ss = dmsdp.nextCseq()
+                                dmsdp.sendTextEncrypted(Stage3Protocol.speakerTriggerText(ss),
+                                    "speaker触发SET_PARAMETER CSeq=$ss")
+                                announce(portAt(0), "探针档7 502+speaker触发(端口固定基线)") }
                             8 -> { log("探针档8 (${waitedSec}s): 文件分享端口探针 cmdId7=18081 cmdId8=18082+端口${portAt(2)} (车机反连文件端口=IP可达+管理通道通, 不连=IP/入口问题)")
                                 dmsdp.sendRecord(Stage3Protocol.deviceRecord(1, 17,
                                     "{\"cmdId\":\"7\",\"port\":18081}".toByteArray(Charsets.UTF_8)),
@@ -287,27 +326,20 @@ class Stage3Session(
                                     "{\"cmdId\":\"8\",\"port\":18082}".toByteArray(Charsets.UTF_8)),
                                     "管理消息cmdId=8 文件数据端口18082")
                                 announce(portAt(0), "探针档8 文件端口反连探针(端口固定基线)") }
-                            9 -> { log("探针档9 (${waitedSec}s): 蓝牙消息层探活命令1+能力串变体1(只组成员)重协商+端口${portAt(3)} (蓝牙状态/能力串tag嫌疑)")
-                                try {
-                                    retained?.send(Protocol.plainFrame(Protocol.OUTER_MESSAGE, Protocol.tlv(1)),
-                                        "蓝牙消息层探活命令1")
-                                    retained?.send(Stage3Protocol.dataChannelRequestFrameVariant(1),
-                                        "数据通道重协商 能力串变体1(只组成员)")
-                                } catch (e: Exception) { log("探针档9 蓝牙发送失败: ${e.message}") }
-                                announce(portAt(0), "探针档9 蓝牙探活+能力串变体1(端口固定基线)") }
-                            10 -> { log("探针档10 (${waitedSec}s): 能力串变体2(极简去未知tag)重协商+端口${portAt(4)}")
-                                try {
-                                    retained?.send(Stage3Protocol.dataChannelRequestFrameVariant(2),
-                                        "数据通道重协商 能力串变体2(极简)")
-                                } catch (e: Exception) { log("探针档10 蓝牙发送失败: ${e.message}") }
-                                announce(portAt(0), "探针档10 能力串变体2(端口固定基线)") }
+                            9 -> { log("探针档9 (${waitedSec}s): 关闭蓝牙控制通道后宣告 (真手机WiFi接上后主动关蓝牙, 原厂或以蓝牙断开为交接完成信号)")
+                                try { retained?.close() } catch (e: Exception) { log("探针档9 关蓝牙失败: ${e.message}") }
+                                log("探针档9: 蓝牙控制通道已关闭, 观察车机是否反连/拆热点")
+                                announce(portAt(0), "探针档9 关蓝牙后宣告(端口固定基线)") }
+                            10 -> { log("探针档10 (${waitedSec}s): 宣告40078端口 (测试向量偏40000+端口档)")
+                                announce(40078, "探针档10 端口40078") }
                             11 -> { log("探针档11 (${waitedSec}s): DMSDP文本OPTIONS(手机侧发起)+SET_PARAMETER+端口${portAt(0)} (协议版本/文本协商嫌疑)")
                                 val s1 = dmsdp.nextCseq()
                                 dmsdp.sendTextEncrypted(Stage3Protocol.dmsdpText(
                                     "OPTIONS * DMSDP/1.0", listOf("CSeq" to s1.toString())),
                                     "手机侧OPTIONS CSeq=$s1")
                                 announce(portAt(0), "探针档11 DMSDP文本OPTIONS") }
-                            12 -> { log("探针档12 (${waitedSec}s): 服务请求104掩码变体(display位8/全1)+cmdId1/2+端口${portAt(1)} (104掩码嫌疑)")
+                            12 -> { log("探针档12 (${waitedSec}s): 服务请求104掩码变体(旧0x27FFFF/display位8/全1)+cmdId1/2+端口${portAt(1)} (104掩码嫌疑)")
+                                dmsdp.sendRecord(Stage3Protocol.serviceRequest104(0x0027FFFF), "服务请求104 掩码=0x0027FFFF(旧基线)")
                                 dmsdp.sendRecord(Stage3Protocol.serviceRequest104(8), "服务请求104 掩码=8(display)")
                                 dmsdp.sendRecord(Stage3Protocol.serviceRequest104(-1), "服务请求104 掩码=全1")
                                 dmsdp.sendRecord(Stage3Protocol.managementRecord(1), "管理消息cmdId=1(重发)")
@@ -320,18 +352,42 @@ class Stage3Session(
                         log("探针档$due 执行异常: ${e.javaClass.simpleName}: ${e.message} (继续等待)")
                     }
                 }
+                if (!hisightClaimed.get() && escalation >= 13 && waitedSec >= 84 && waitedSec % 15 == 0L && now - lastHoldAnnounce > 10_000) {
+                    lastHoldAnnounce = now
+                    try { announce(portAt(0), "基线保持重宣告 (${waitedSec}s)") } catch (_: Exception) {}
+                }
                 if (dmsdp.closed.get())
                     throw Stage3Exception("等ANNOUNCE",
                         "DMSDP控制连接已被车机关闭 (宣告后${waitedSec}秒, 探针到第${escalation}档; 看日志车机最后消息/蓝牙帧/文件探针)")
             }
             val announce = announceRef.get()
                 ?: throw Stage3Exception("等ANNOUNCE",
-                    "90秒探针矩阵内车机未连任一HiSight端口$hisightPorts (DMSDP层已通, 卡在投屏入口; 看日志各档位/文件探针/蓝牙帧/实际IP)")
-            if (!announce.startsWith("ANNOUNCE"))
-                throw Stage3Exception("等ANNOUNCE",
-                    "车机反连了HiSight端口但首条不是ANNOUNCE, 原文已记日志 (DMSDP层已通)")
-            log("阶段3成功: 收到车机ANNOUNCE:\n$announce")
-            return "车机已反连HiSight端口并发出ANNOUNCE, DMSDP全链路打通"
+                    "95秒内车机未连任一HiSight端口$hisightPorts (DMSDP层已通, 卡在投屏入口; 将自动清理重连)")
+            if (announce.startsWith("FAIL:"))
+                throw Stage3Exception("HiSight协商", announce.removePrefix("FAIL:"))
+            log("阶段3成功: $announce")
+            onPrompt("阶段3成功: $announce, 长时间投屏中(无时限, 别锁屏别退出)")
+            // 推流保持: DMSDP保活+排水, 无时限(12小时上限防泄漏), 直到HiSight结束/车机关闭/用户退出
+            val holdDeadline = System.currentTimeMillis() + 12 * 3600_000L
+            var holdKeepAlive = System.currentTimeMillis() + 1_000
+            while (System.currentTimeMillis() < holdDeadline && hisightEnded.get() == null && !dmsdp.closed.get() && !SessionControl.stopRequested) {
+                var f = dmsdp.pollFrame(200)
+                while (f != null) { handleDmsdpFrame(dmsdp, f); f = dmsdp.pollFrame(0) }
+                val nowMs = System.currentTimeMillis()
+                if (nowMs >= holdKeepAlive) {
+                    try { dmsdp.sendKeepAlive() } catch (_: Exception) { break }
+                    holdKeepAlive = nowMs + 1_000
+                }
+            }
+            if (SessionControl.stopRequested) {
+                lastEndKind = "user_stop"
+                log("用户正常停止: 发HiSight TEARDOWN + DMSDP停止消息让车机清会话缓存")
+                try { hisightSenderRef?.requestTeardown("用户正常停止") } catch (_: Exception) {}
+                Thread.sleep(400)
+            } else if (dmsdp.closed.get() && hisightEnded.get() == null) {
+                lastEndKind = "abort"
+            }
+            return "$announce; ${hisightEnded.get() ?: if (SessionControl.stopRequested) "用户正常停止" else "保持12小时上限后主动结束"}"
         } finally {
             cleanup()
         }
@@ -444,13 +500,17 @@ class Stage3Session(
     /** 先试静态建议IP入网: 2026-12-23真车两次DHCP实际IP(.123/.204)≠建议IP(.2),
      *  车机可能按建议IP反连HiSight而连不上; 静态IP失败再回退DHCP。 */
     private fun joinWifi(info: Stage3Protocol.WifiConnInfo): Network {
+        // 2026-12-24晚: 静态IP已证伪(车机按101实际IP反连), 且静态尝试疑似污染
+        // 系统网络请求导致后续DHCP也onUnavailable。直接DHCP, 失败清理残留后间隔重试一次。
+        log("WiFi入网: DHCP直连(跳过静态IP尝试, 建议IP=${info.phoneIp}仅供参考)")
         try {
-            return joinWifiAttempt(info, staticIp = true)
+            return joinWifiAttempt(info, staticIp = false)
         } catch (e: Stage3Exception) {
-            log("WiFi入网: 静态建议IP(${info.phoneIp})入网失败 (${e.message}), 回退DHCP重试")
-            // 清掉上次回调再重试
+            log("WiFi入网: DHCP首次失败 (${e.message}), 清理残留请求等3秒后重试一次")
             netCallback?.let { cb -> try { cm?.unregisterNetworkCallback(cb) } catch (_: Exception) {} }
             netCallback = null
+            try { cm?.bindProcessToNetwork(null) } catch (_: Exception) {}
+            Thread.sleep(3_000)
             return joinWifiAttempt(info, staticIp = false)
         }
     }
@@ -530,6 +590,56 @@ class Stage3Session(
         }
     }
 
+    /** 静态IP隐藏入口: specifier build() 后反射取 @hide wifiConfiguration 可变对象,
+     *  用公开 API (API33+) setIpConfiguration 设静态建议IP, 并关MAC随机化。
+     *  系统校验未查IP配置, 静态配置可穿过进入IpClient; hidden API拦截则日志判读。 */
+    private fun applyStaticIpViaWifiConfiguration(
+        specifier: WifiNetworkSpecifier, info: Stage3Protocol.WifiConnInfo,
+    ) {
+        try {
+            val field = specifier.javaClass.getDeclaredField("wifiConfiguration")
+                .apply { isAccessible = true }
+            val wifiConfig = field.get(specifier)
+                ?: run { log("WiFi入网: wifiConfiguration字段为空, 隐藏静态IP入口不可用"); return }
+            val linkAddrClass = Class.forName("android.net.LinkAddress")
+            val linkAddr = linkAddrClass
+                .getDeclaredConstructor(InetAddress::class.java, Int::class.javaPrimitiveType)
+                .apply { isAccessible = true }
+                .newInstance(InetAddress.getByName(info.phoneIp), 24)
+            val staticBuilderClass = Class.forName("android.net.StaticIpConfiguration\$Builder")
+            val sb = staticBuilderClass.getDeclaredConstructor().apply { isAccessible = true }.newInstance()
+            staticBuilderClass.getMethod("setIpAddress", linkAddrClass).invoke(sb, linkAddr)
+            staticBuilderClass.getMethod("setGateway", InetAddress::class.java)
+                .invoke(sb, InetAddress.getByName(info.carIp))
+            try {
+                staticBuilderClass.getMethod("setDnsServers", Iterable::class.java)
+                    .invoke(sb, listOf(InetAddress.getByName(info.carIp)))
+            } catch (e: Exception) { log("WiFi入网: 隐藏入口DNS设置跳过 (${e.message})") }
+            val staticCfg = staticBuilderClass.getMethod("build").invoke(sb)
+            val ipBuilderClass = Class.forName("android.net.IpConfiguration\$Builder")
+            val ib = ipBuilderClass.getDeclaredConstructor().apply { isAccessible = true }.newInstance()
+            ipBuilderClass.getMethod("setStaticIpConfiguration",
+                Class.forName("android.net.StaticIpConfiguration")).invoke(ib, staticCfg)
+            val ipCfg = ipBuilderClass.getMethod("build").invoke(ib)
+            wifiConfig.javaClass.getMethod("setIpConfiguration",
+                Class.forName("android.net.IpConfiguration")).invoke(wifiConfig, ipCfg)
+            // 顺带关MAC随机化 (RANDOMIZATION_NONE=0), 入网MAC可能变出厂MAC
+            try {
+                wifiConfig.javaClass.getField("macRandomizationSetting").setInt(wifiConfig, 0)
+                log("WiFi入网: 已设macRandomizationSetting=0(关随机化)")
+            } catch (e: Exception) {
+                log("WiFi入网: 关MAC随机化失败 ${e.javaClass.simpleName}: ${e.message}")
+            }
+            val readBack = try {
+                wifiConfig.javaClass.getMethod("getIpConfiguration").invoke(wifiConfig)?.toString()
+            } catch (_: Exception) { "回读失败" }
+            log("WiFi入网: 隐藏入口静态IP已设置 ${info.phoneIp}/24 网关=${info.carIp}, 回读=$readBack")
+        } catch (e: Exception) {
+            log("WiFi入网: 隐藏入口静态IP失败 ${e.javaClass.simpleName}: ${e.message} " +
+                "(hidden API拦截可 adb shell settings put global hidden_api_policy 1 放行)")
+        }
+    }
+
     private fun joinWifiAttempt(info: Stage3Protocol.WifiConnInfo, staticIp: Boolean): Network {
         val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         cm = connectivity
@@ -542,6 +652,7 @@ class Stage3Session(
                 if (staticIp) applyStaticIp(this, info)
             }
             .build()
+        if (staticIp) applyStaticIpViaWifiConfiguration(specifier, info)
         val request = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -567,23 +678,26 @@ class Stage3Session(
             }
         }
         netCallback = callback
-        onPrompt("请点系统弹窗: 连接车机WiFi「${info.ssid}」")
+        onPrompt("★★ 请立即点系统弹窗「连接」: 加入车机WiFi「${info.ssid}」(DHCP直连) ★★")
         log("WiFi入网: 请求加入 SSID=\"${info.ssid}\" BSSID=${info.bssid} 频率=${info.frequencyMhz}MHz, " +
             "系统会弹确认框请点连接 (90秒超时); 加入后无外网属正常")
         val timeoutMs = if (staticIp) 40_000 else 90_000
         connectivity.requestNetwork(request, callback, timeoutMs)
-        if (!latch.await(timeoutMs / 1000L + 5, TimeUnit.SECONDS))
+        if (!latch.await(timeoutMs / 1000L + 5, TimeUnit.SECONDS)) {
+            try { connectivity.unregisterNetworkCallback(callback) } catch (_: Exception) {}
+            if (netCallback === callback) netCallback = null
             throw Stage3Exception("WiFi入网", "等系统入网回调超时 (弹窗没点/热点搜不到; 确认车机热点已开、手机WiFi已开)")
+        }
         failure.get()?.let {
+            try { connectivity.unregisterNetworkCallback(callback) } catch (_: Exception) {}
+            if (netCallback === callback) netCallback = null
             throw Stage3Exception("WiFi入网", "$it (检查: 弹窗是否点了连接、SSID/BSSID是否对、车机热点是否还开着)")
         }
         val network = result.get() ?: throw Stage3Exception("WiFi入网", "回调完成但没拿到Network")
-        try {
-            val bound = connectivity.bindProcessToNetwork(network)
-            log("WiFi入网: bindProcessToNetwork=$bound (后续TCP强制走车机热点)")
-        } catch (e: Exception) {
-            log("WiFi入网: bindProcessToNetwork失败 ${e.message} (继续, 靠socket绑定网络)")
-        }
+        carNetwork = network
+        // 自动兜底版: 不再 bindProcessToNetwork 全进程绑热点 (那会抢走全机默认路由致无网);
+        // 投屏 TCP/UDP socket 逐个绑车机网络, 其他应用保留蓝牙共享/双WiFi走外网的可能。
+        log("WiFi入网: 只绑投屏socket到车机网络, 不绑全进程 (保留蓝牙共享/双WiFi外网可能; 无HiCar接口可借车机网络)")
         return network
     }
 
@@ -710,6 +824,9 @@ class Stage3Session(
                 log("WiFi控制: 握手观察期收到外层类型=${f.outerType} 载荷=${f.payload.toHexSpaced()} (已记录)")
             }
         }
+        if (!sawCarRequest && !plaintextConfirmed)
+            throw Stage3Exception("WiFi发起帧超时",
+                "入网成功但车机不发WiFi控制发起帧且无TLV6应答 (疑车机旧会话缓存), 将注销网络请求等5秒重走PIN")
         if (!plaintextConfirmed) log("WiFi控制: 未收到明确TLV6应答, 仍回第二帧并继续尝试业务20")
         val reply = Stage3Protocol.wifiHandshakeReplyFrame(summary12Hex)
         log("WIFI-CTRL TX 回应车机发起帧 ${reply.size}B: ${reply.toHexSpaced()}")
@@ -913,18 +1030,19 @@ class Stage3Session(
         throw Stage3Exception("DMSDP加密协商", "15秒内未收到车机明文200确认")
     }
 
-    private fun dmsdpExchange(dmsdp: DmsdpControl, selfAuthId: String, localIp: String, timePort: Int) {
+    private fun dmsdpExchange(dmsdp: DmsdpControl, selfAuthId: String, localIp: String, carIp: String, timePort: Int) {
         val seq = dmsdp.nextCseq()
         val monotonicUs = SystemClock.elapsedRealtimeNanos() / 1_000
         dmsdp.sendTextEncrypted(
             Stage3Protocol.timeSyncText(seq, timePort, monotonicUs),
             "时间同步SET_PARAMETER CSeq=$seq TimeServerPort=$timePort")
+        // 101 全字段基线 (dmsdp 14.2.1.300 PackageTool 字段集 + support_version)
         dmsdp.sendRecord(
-            Stage3Protocol.deviceInfo101(selfAuthId, deviceName, localIp),
-            "设备信息101 deviceType=1(手机) localIp=$localIp")
+            Stage3Protocol.deviceInfo101Full(selfAuthId, deviceName, localIp, carIp, phoneBluetoothMac()),
+            "设备信息101全字段 deviceType=1 localIp=$localIp remoteIp=$carIp bluetoothMac=${phoneBluetoothMac()}")
         dmsdp.sendRecord(
             Stage3Protocol.serviceRequest104(),
-            "服务请求104 掩码=0x0027FFFF")
+            "服务请求104 掩码=831(真手机requestDeviceService值)")
         // 管理消息: 真手机会发 cmdId1(请通告文件能力)/2(请网络信息); 此前没发,
         // 车机宣告后不反连的候选缺失项之一, 本次补上 (车机应答会在收集期日志里体现)
         dmsdp.sendRecord(Stage3Protocol.managementRecord(1), "管理消息cmdId=1(请通告文件能力)")
@@ -951,7 +1069,13 @@ class Stage3Session(
             if (dmsdp.closed.get() && dmsdp.frames.isEmpty())
                 throw Stage3Exception("DMSDP交换", "车机在设备信息/服务请求后关闭控制连接 (看日志最后消息)")
         }
-        log("DMSDP交换收集结束(耗时${System.currentTimeMillis() - start}ms): 车机服务声明102=${if (saw102) "已收到" else "未收到(继续宣告端口试探)"}, 立即宣告HiSight端口")
+        log("DMSDP交换收集结束(耗时${System.currentTimeMillis() - start}ms): 车机服务声明102=${if (saw102) "已收到" else "未收到(继续宣告端口试探)"}")
+        // 真手机时序 (dmsdp 14.2.1.300 证实): startDeviceService 是本地启动,
+        // 不发线上 103 (201/204 只是本地事件码); 线上 103 只在 updateDeviceService
+        // 时对 display 发 202/203。display 本地启动 -> HiSight 服务器就绪(3103)
+        // -> module5 宣告端口。故基线不发 103, 收集完 102 直接宣告。
+        val services = synchronized(carServiceJsons) { ArrayList(carServiceJsons) }
+        log("服务启动(本地): 已收集${services.size}个车机服务声明, 按真手机时序不发103, 直接宣告HiSight端口")
     }
 
     /** 处理一帧DMSDP控制数据; onDeviceCommand 回报 module3 命令号。宣告后阶段也要持续处理保活等。 */
@@ -974,6 +1098,9 @@ class Stage3Session(
                             if (cmd == 102) {
                                 val body = String(record.data.copyOfRange(n, record.data.size), Charsets.UTF_8)
                                 if (body.contains("\"display1\"")) displayServiceJson = body
+                                synchronized(carServiceJsons) {
+                                    if (body !in carServiceJsons) carServiceJsons.add(body)
+                                }
                             }
                         }
                     }
@@ -1010,42 +1137,77 @@ class Stage3Session(
     // ---------- HiSight ANNOUNCE ----------
     private fun acceptAnnounce(
         server: ServerSocket,
+        localIp: String,
         ref: AtomicReference<String?>,
         latch: CountDownLatch,
+        endedRef: AtomicReference<String?>,
+        claimed: AtomicBoolean,
     ) {
+        // 循环accept: 自连验证单独识别不占位; 首个车机连接接管HiSight协商+推流。
+        // 2026-12-24晚实测: 车机宣告后28ms反连7000, 首帧为BE32长度前缀+ANNOUNCE,
+        // 此前误判为"首条不是ANNOUNCE"并立即清理, 协商根本没机会进行。
         try {
-            server.soTimeout = 90_000
-            val socket = server.accept()
-            sockets.add(socket)
-            log("HiSight: 车机已反连 ${socket.inetAddress.hostAddress}:${socket.port} -> 本地${socket.localPort}")
-            socket.soTimeout = 15_000
-            val buf = ByteArray(8192)
-            val sb = StringBuilder()
-            try {
-                while (true) {
-                    val n = socket.inputStream.read(buf)
-                    if (n < 0) break
-                    val data = buf.copyOf(n)
-                    log("HiSight RX ${n}B: ${data.toHexSpaced()}")
-                    sb.append(String(data, Charsets.UTF_8))
-                    if (sb.contains("\r\n\r\n")) {
-                        // 正文可能还没到全, 再多读一小会儿
-                        socket.soTimeout = 1_500
-                    }
+            server.soTimeout = 1_000
+            while (!server.isClosed) {
+                val socket = try { server.accept() } catch (_: java.net.SocketTimeoutException) { continue }
+                sockets.add(socket)
+                val from = socket.inetAddress.hostAddress
+                log("★ HiSight入站连接 $from:${socket.port} -> 本地${socket.localPort}")
+                if (from == localIp) {
+                    log("HiSight入站为本机自连验证, 关闭不占位")
+                    try { socket.close() } catch (_: Exception) {}
+                    continue
                 }
-            } catch (_: Exception) { /* 超时/关闭都按已收内容判读 */ }
-            val text = sb.toString()
-            log("HiSight RX 文本 (本地端口${socket.localPort}): ${text.replace("\r\n", "\\r\\n")}")
-            if (text.isNotEmpty()) {
-                if (!text.startsWith("ANNOUNCE"))
-                    log("HiSight: 车机连上了端口${socket.localPort}但首条不是ANNOUNCE, 原文已记录")
-                if (ref.compareAndSet(null, text)) latch.countDown()
-            } else {
-                log("HiSight: 车机连上端口${socket.localPort}但未发数据就断开 (端口可达证据, 继续等其他端口)")
+                if (!claimed.compareAndSet(false, true)) {
+                    log("HiSight已有控制连接在协商/推流, 额外连接只记录后关闭")
+                    Thread {
+                        try {
+                            socket.soTimeout = 3_000
+                            val buf = ByteArray(4096)
+                            val n = socket.inputStream.read(buf)
+                            if (n > 0) log("HiSight额外连接 RX ${n}B: ${buf.copyOf(n).toHexSpaced()}")
+                        } catch (_: Exception) {}
+                        try { socket.close() } catch (_: Exception) {}
+                    }.apply { isDaemon = true }.start()
+                    continue
+                }
+                log("★ 车机已反连HiSight控制端口, 开始协商(加密/能力/SETUP/PLAY/测试图推流)")
+                try { carNetwork?.bindSocket(socket) } catch (e: Exception) {
+                    log("HiSight控制socket绑车机网络失败: ${e.message} (继续, 靠路由)")
+                }
+                Thread {
+                    val sender = HiSightSender(
+                        control = socket,
+                        sessionKey = sessionKey!!,
+                        log = log,
+                        registerServer = { servers.add(it) },
+                        registerSocket = { sockets.add(it) },
+                        onStreaming = { msg ->
+                            if (ref.compareAndSet(null, msg)) latch.countDown()
+                        },
+                        onEnded = { msg, kind ->
+                            endedRef.set(msg)
+                            lastEndKind = kind
+                            if (ref.compareAndSet(null, "FAIL:$msg")) latch.countDown()
+                        },
+                        bindSocket = { s ->
+                            try { carNetwork?.bindSocket(s) } catch (_: Exception) {}
+                        },
+                    )
+                    hisightSenderRef = sender
+                    sender.run()
+                }.apply { isDaemon = true }.start()
             }
         } catch (e: Exception) {
             log("HiSight监听结束 (端口${server.localPort}): ${e.javaClass.simpleName}: ${e.message}")
         }
+    }
+
+    /** 手机蓝牙MAC: 系统多半回02:00:00:00:00:00, 此时回退上报WiFi MAC并在日志注明。 */
+    private fun phoneBluetoothMac(): String {
+        val addr = try { adapter.address } catch (_: Exception) { null }
+        return if (!addr.isNullOrEmpty() && addr != "02:00:00:00:00:00") addr.lowercase()
+        else wifiMac
     }
 
     /** IP别名探针: 实际IP≠建议IP时, 无root尝试让网卡应答建议IP的连接。
@@ -1209,25 +1371,50 @@ class Stage3Session(
 
     private fun acceptAndLog(server: ServerSocket, what: String) {
         try {
-            server.soTimeout = 90_000
-            val socket = server.accept()
-            sockets.add(socket)
-            log("$what: 车机已连接 ${socket.inetAddress.hostAddress}:${socket.port}")
-            socket.soTimeout = 10_000
-            val buf = ByteArray(4096)
-            try {
-                while (true) {
-                    val n = socket.inputStream.read(buf)
-                    if (n < 0) break
-                    log("$what RX ${n}B: ${buf.copyOf(n).toHexSpaced()}")
-                }
-            } catch (_: Exception) {}
+            server.soTimeout = 1_000
+            while (!server.isClosed) {
+                val socket = try { server.accept() } catch (_: java.net.SocketTimeoutException) { continue }
+                sockets.add(socket)
+                log("★ $what: 入站连接 ${socket.inetAddress.hostAddress}:${socket.port} -> 本地${socket.localPort}")
+                Thread {
+                    try {
+                        socket.soTimeout = 10_000
+                        val buf = ByteArray(4096)
+                        while (true) {
+                            val n = socket.inputStream.read(buf)
+                            if (n < 0) break
+                            log("$what RX ${n}B: ${buf.copyOf(n).toHexSpaced()}")
+                        }
+                    } catch (_: Exception) {}
+                }.apply { isDaemon = true }.start()
+            }
         } catch (e: Exception) {
             log("$what 监听结束: ${e.javaClass.simpleName}: ${e.message}")
         }
     }
 
     private fun cleanup() {
+        // 正常退出/失败清理都主动通知车机结束会话, 让车机清旧会话缓存, 减少下轮握手被忽略。
+        try { hisightSenderRef?.requestTeardown("会话清理") } catch (_: Exception) {}
+        val dmsdp = dmsdpRef
+        if (dmsdp != null && !dmsdp.closed.get()) {
+            try {
+                displayServiceJson?.let { json ->
+                    dmsdp.sendRecord(Stage3Protocol.serviceStatus103(205, json),
+                        "DMSDP停止: 服务状态103 action=205(停止) display1")
+                }
+                val seq = dmsdp.nextCseq()
+                dmsdp.sendTextEncrypted(
+                    "TEARDOWN * DMSDP/1.0\r\nCSeq: $seq\r\n\r\n".toByteArray(Charsets.UTF_8),
+                    "DMSDP停止: TEARDOWN CSeq=$seq (让车机清会话缓存)")
+                log("已发DMSDP停止消息 (103/205 + TEARDOWN), 等300ms让车机处理")
+                Thread.sleep(300)
+            } catch (e: Exception) {
+                log("发DMSDP停止消息失败: ${e.javaClass.simpleName}: ${e.message} (继续清理)")
+            }
+        }
+        dmsdpRef = null
+        hisightSenderRef = null
         try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Exception) {}
         try { if (wifiLock?.isHeld == true) wifiLock?.release() } catch (_: Exception) {}
         for (s in servers) try { s.close() } catch (_: Exception) {}

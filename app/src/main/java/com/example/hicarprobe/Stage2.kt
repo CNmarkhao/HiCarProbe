@@ -109,6 +109,8 @@ class Stage2Session(
     private val describeFrame: (Protocol.Frame) -> Unit,
     /** 阶段3: 认证成功后不关蓝牙控制通道, 经 Result.retained 交给后续流程续用。 */
     private val retainControl: Boolean = false,
+    /** 自动重连轮次 0=首次(基线安全通道优先), 1..3 换 RFCOMM 通道/刷新 SDP 缓存。 */
+    private val attempt: Int = 0,
 ) {
     class Stage2Exception(val step: String, message: String) : Exception("[$step] $message")
 
@@ -325,15 +327,47 @@ class Stage2Session(
         }
     }
 
+    /** BluetoothSocket.connect() 无超时参数: 看门狗到点关 socket 打断, 防车机缓存卡死时无限等。 */
+    private fun connectWithTimeout(socket: BluetoothSocket, timeoutMs: Long, what: String) {
+        val done = AtomicBoolean(false)
+        val watchdog = Thread {
+            try { Thread.sleep(timeoutMs) } catch (_: InterruptedException) {}
+            if (!done.get() && !socket.isConnected) {
+                log("$what 连接超时看门狗触发 (${timeoutMs}ms), 关闭 socket 打断阻塞 connect")
+                try { socket.close() } catch (_: Exception) {}
+            }
+        }
+        watchdog.isDaemon = true
+        watchdog.start()
+        try { socket.connect() } finally { done.set(true); watchdog.interrupt() }
+    }
+
     private fun connectControl(): BluetoothSocket {
         val device: BluetoothDevice = adapter.getRemoteDevice(mac)
-        log("连接控制通道 RFCOMM FE35 -> $mac (安全通道优先)")
-        val socket = try {
-            device.createRfcommSocketToServiceRecord(FE35_UUID).also { it.connect() }
-        } catch (e: Exception) {
-            log("安全 RFCOMM 失败(${e.message}), 改试非安全通道")
+        val insecureFirst = AutoFallback.rfcommInsecureFirst(attempt)
+        if (AutoFallback.rfcommRefreshSdpCache(attempt)) {
+            // 清蓝牙缓存记录: 刷新 SDP 服务记录 + 取消发现, 逼系统重查车机服务
+            try { adapter.cancelDiscovery() } catch (_: Exception) {}
             try {
-                device.createInsecureRfcommSocketToServiceRecord(FE35_UUID).also { it.connect() }
+                val ok = device.fetchUuidsWithSdp()
+                log("自动重连第${attempt}次: 已刷新蓝牙SDP缓存记录 fetchUuidsWithSdp=$ok")
+                Thread.sleep(1_500)
+            } catch (e: Exception) { log("刷新SDP缓存失败: ${e.message} (继续连接)") }
+        }
+        log("连接控制通道 RFCOMM FE35 -> $mac (${if (insecureFirst) "非安全通道优先(自动重连换通道)" else "安全通道优先"})")
+        fun tryOne(insecure: Boolean): BluetoothSocket {
+            val s = if (insecure) device.createInsecureRfcommSocketToServiceRecord(FE35_UUID)
+                else device.createRfcommSocketToServiceRecord(FE35_UUID)
+            try { connectWithTimeout(s, 15_000, "控制通道RFCOMM") }
+            catch (e: Exception) { try { s.close() } catch (_: Exception) {}; throw e }
+            return s
+        }
+        val socket = try {
+            tryOne(insecureFirst)
+        } catch (e: Exception) {
+            log("${if (insecureFirst) "非安全" else "安全"} RFCOMM 失败(${e.message}), 改试${if (insecureFirst) "安全" else "非安全"}通道")
+            try {
+                tryOne(!insecureFirst)
             } catch (e2: Exception) {
                 throw Stage2Exception("连接控制通道",
                     "安全/非安全 RFCOMM 均失败: ${e2.javaClass.simpleName}: ${e2.message}")
@@ -484,7 +518,7 @@ class Stage2Session(
             try {
                 log("  尝试 $name ...")
                 val socket = make()
-                socket.connect()
+                connectWithTimeout(socket, 10_000, "认证子通道RFCOMM")
                 log("  $name 连接成功")
                 return socket
             } catch (e: Exception) {

@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.hicarprobe"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "2026.12.24-101全字段版"
     }
 
     buildTypes {

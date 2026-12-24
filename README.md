@@ -209,3 +209,40 @@ USB有线探测按钮：枚举 USB 设备/配件、网卡快照、mDNS 5353 被�
 只有档1（8000）与档5（随机高位）测端口变量，档13 全端口重宣告收尾。
 OpenHC 接收端证据：反连目标取业务20连接的实际 TCP 对端地址，不用连接串建议IP/101 IP，
 故 IP 不一致嫌疑降级，文件端口探针（档8）可实车区分 IP 可达性。
+
+### 研究整合修正（E01/IP 两路研究后）
+- 旧日志判读：车机 101 的 remoteIp=实际IP(.146)，IP 不一致嫌疑基本排除。
+- 103 动作改 203=RESUME（E01 引华为 SDK 文档：202=PAUSE、203=RESUME），201/200 无依据。
+- 档7 改品牌图标502+speaker触发；档9 改关闭蓝牙控制通道后宣告（真手机 WiFi 接上后主动关蓝牙）；
+  档10 改宣告 40078 端口；候选端口加 40078/41000；宣告前监听自连验证。
+- 时间同步 TimeUsLow 改有符号写（真手机行为）。
+- 静态IP新增隐藏入口：specifier build 后反射 wifiConfiguration + 公开 IpConfiguration API
+  设静态建议IP并关 MAC 随机化，日志回读判读。
+- 101 全字段 bluetoothMac 优先填手机真实蓝牙 MAC（系统回 02:00 时回退 WiFi MAC）。
+
+### HiCar 手机端静态分析修正（2026-12-24，14.2.0.400）
+
+公开镜像取得 com.huawei.hicar 14.2.0.400（MD5 与镜像站标注一致）做行为级静态分析：
+DMSDP 线上协议不在 HiCar 应用内，应用只调系统 DMSDP 服务的 SDK 接口
+（connectDevice / requestDeviceService / startDeviceService / updateDeviceService），
+module5 宣告、101/102/104 字段、502、时间同步应答均在系统服务 com.huawei.dmsdp 内，
+该包公开镜像（APKMirror/Uptodown）当前无法下载，未能分析。
+应用层时序证实：认证成功→connectDevice→通道建立回调→requestDeviceService(831)
+→收到 102 服务声明后立即逐个 startDeviceService 启动；动作码 201=启动/可用、
+202=暂停(切车机UI)、203=恢复(切回HiCar)、204=已启动、205=停止、206=异常。
+据此基线改为真手机序：104 掩码 831（旧 0x27FFFF 降探针档12）→收集 102
+→宣告前对全部服务发 103/201→宣告 7000；探针档6 改全服务 103/201 重发（原 200 无依据）。
+蓝牙：应用层 nearby 断开方法存在但无调用点，认证后不断开蓝牙控制通道，
+关蓝牙嫌疑降级（探针档9 保留证伪）。
+
+## 2026-12-24 晚 HiSight 协商+测试画面版
+
+实车日志（190503/190654 两轮一致，184834 亦然）：基线档0宣告 7000 后车机 28~33ms
+反连 192.168.43.1，首帧 142B = BE32(0x8A=138) 长度前缀 + 明文 ANNOUNCE
+(encrypt_list=aes128ctr;version=1)。此前误判"首条不是ANNOUNCE"并立即清理，
+协商未曾进行；车机黑屏+已连接即已进投屏界面等画面。
+新版：自连识别不占位，首个车机连接接管 HiSight 协商
+（回200→手机ANNOUNCE选加密→OPTIONS→GET_PARAMETER查能力→SET_PARAMETER选参→
+触发SETUP→回Transport视频/回控端口→PLAY），随后 MediaCodec 编码测试图
+（色条+移动块+帧计数，1920x720 能力封顶）经 RTP/PES/AES-CTR 推流，
+成功后保持会话约5分钟。JVM 自检 91 项全过（含实车 ANNOUNCE 原文与视频封包回环）。
